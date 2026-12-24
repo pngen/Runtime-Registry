@@ -1,3 +1,4 @@
+#include <limits>
 #include <runtimeregistry/version.hpp>
 
 #include <algorithm>
@@ -19,8 +20,9 @@ bool parse_u64(std::string_view s, std::int64_t* out) {
   if (s.size() > 1 && s[0] == '0') return false;
   for (char c : s) {
     if (c < '0' || c > '9') return false;
-    v = v * 10 + (c - '0');
-    if (v < 0) return false;  // overflow guard
+    const std::int64_t digit = c - '0';
+    if (v > (std::numeric_limits<std::int64_t>::max() - digit) / 10) return false;
+    v = v * 10 + digit;
   }
   *out = v;
   return true;
@@ -46,6 +48,7 @@ bool valid_dot_identifiers(std::string_view s) {
     if (all_digit && id.size() > 1 && id[0] == '0') return false;
     if (dot == std::string_view::npos) break;
     start = dot + 1;
+    if (start == s.size()) return false;  // ends with a dot
   }
   return true;
 }
@@ -107,9 +110,7 @@ std::optional<SemanticVersion> SemanticVersion::parse(std::string_view text) {
   if (pat.find('.') != std::string_view::npos) return std::nullopt;
   if (!parse_u64(maj, &v.major)) return std::nullopt;
   if (!parse_u64(min, &v.minor)) return std::nullopt;
-  if (!pat.empty()) {
-    if (!parse_u64(pat, &v.patch)) return std::nullopt;
-  }
+  if (!parse_u64(pat, &v.patch)) return std::nullopt;
   return v;
 }
 
@@ -141,10 +142,9 @@ int SemanticVersion::compare(const SemanticVersion& other) const noexcept {
     for (char c : A) if (c < '0' || c > '9') { A_num = false; break; }
     for (char c : B) if (c < '0' || c > '9') { B_num = false; break; }
     if (A_num && B_num) {
-      std::int64_t an = 0, bn = 0;
-      for (char c : A) an = an * 10 + (c - '0');
-      for (char c : B) bn = bn * 10 + (c - '0');
-      if (an != bn) return an < bn ? -1 : 1;
+      // Numbers without leading zeros, of any length: the longer is greater.
+      if (A.size() != B.size()) return A.size() < B.size() ? -1 : 1;
+      if (A != B) return A < B ? -1 : 1;
     } else if (A_num != B_num) {
       return A_num ? -1 : 1;
     } else {

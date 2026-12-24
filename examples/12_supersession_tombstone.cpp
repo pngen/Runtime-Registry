@@ -18,5 +18,5 @@ int main() {
   x.version=SemanticVersion::parse("1.0.0").value(); x.lifecycle=Lifecycle::REGISTERING;
   bool rejected=false; try { reg.register_instance(x, env); } catch (const RegistryError& e) { rejected = (e.kind()==ErrorKind::TOMBSTONE_RESURRECTION); }
   std::printf("  tombstone_resurrection_rejected=%d\n", (int)rejected);
-  return 0;
+  return rejected && reg.find_instance(new_inst)->lifecycle == Lifecycle::TOMBSTONED ? 0 : 1;
 }

@@ -3,6 +3,8 @@
 // proof. Serializes writes per connection; blocking I/O is never done while
 // holding a global registry lock.
 
+#include <runtimeregistry/protocol.hpp>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -51,7 +53,14 @@ class TcpServer {
   std::uint16_t port_{0};
 };
 
-// Connect a client to 127.0.0.1:port.
+// One whole frame, however the network cut it up. Nothing when the peer has
+// closed the connection or sent something else.
+[[nodiscard]] std::optional<Frame> receive_frame(TcpSocket& socket);
+// False when the frame is too large for any receiver or could not be sent.
+[[nodiscard]] bool send_frame(TcpSocket& socket, const Frame& frame);
+
+// Connect a client to 127.0.0.1:port; false when that takes longer than the
+// timeout. A negative timeout waits for as long as the system does.
 [[nodiscard]] bool tcp_connect(TcpSocket& out, std::uint16_t port, int timeout_ms = 5000);
 
 }  // namespace runtimeregistry

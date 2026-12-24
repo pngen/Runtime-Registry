@@ -68,8 +68,8 @@ std::uint32_t get_u32(const std::uint8_t* p) {
 }  // namespace
 
 std::vector<std::uint8_t> encode_frame(const Frame& f) {
+  if (f.payload.size() > kMaxPayload) return {};
   const std::uint32_t len = static_cast<std::uint32_t>(f.payload.size());
-  if (len > kMaxPayload) return {};
   std::vector<std::uint8_t> out;
   out.reserve(10 + len);
   put_u32(out, kFrameMagic);

@@ -5,8 +5,25 @@
 #include <runtimeregistry/error.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <system_error>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef ERROR
+#else
+#include <unistd.h>
+#endif
 
 namespace runtimeregistry {
 
@@ -31,8 +48,15 @@ struct R {
   std::uint32_t u32() { if (pos + 4 > n) { ok = false; return 0; } std::uint32_t v = static_cast<std::uint32_t>(p[pos]) | (static_cast<std::uint32_t>(p[pos+1]) << 8) | (static_cast<std::uint32_t>(p[pos+2]) << 16) | (static_cast<std::uint32_t>(p[pos+3]) << 24); pos += 4; return v; }
   std::uint64_t u64() { std::uint64_t lo = u32(); std::uint64_t hi = u32(); return lo | (hi << 32); }
   double f64() { std::uint64_t bits = u64(); double d; std::memcpy(&d, &bits, 8); return d; }
-  std::string str() { std::uint32_t len = u32(); if (!ok || pos + len > n || len > (1u << 24)) { ok = false; return {}; } std::string s(reinterpret_cast<const char*>(p + pos), len); pos += len; return s; }
+  std::string str() { std::uint32_t len = u32(); if (!ok || len > n - pos || len > (1u << 24)) { ok = false; return {}; } std::string s(reinterpret_cast<const char*>(p + pos), len); pos += len; return s; }
 };
+
+// A value after the last defined one is malformed, not a new state.
+template <typename E> E get_enum(R& r, E last) {
+  const std::uint8_t v = r.u8();
+  if (v > static_cast<std::uint8_t>(last)) { r.ok = false; return last; }
+  return static_cast<E>(v);
+}
 
 void put_version(std::vector<std::uint8_t>& b, const SemanticVersion& v) { put_u64(b, static_cast<std::uint64_t>(v.major)); put_u64(b, static_cast<std::uint64_t>(v.minor)); put_u64(b, static_cast<std::uint64_t>(v.patch)); put_str(b, v.prerelease); put_str(b, v.build); }
 SemanticVersion get_version(R& r) { SemanticVersion v; v.major = static_cast<std::int64_t>(r.u64()); v.minor = static_cast<std::int64_t>(r.u64()); v.patch = static_cast<std::int64_t>(r.u64()); v.prerelease = r.str(); v.build = r.str(); return v; }
@@ -41,17 +65,19 @@ template <typename Ver> void put_sv(std::vector<std::uint8_t>& b, const Ver& v) 
 template <typename Ver> Ver get_sv(R& r) { std::int64_t a = static_cast<std::int64_t>(r.u64()); std::int64_t b2 = static_cast<std::int64_t>(r.u64()); std::int64_t c = static_cast<std::int64_t>(r.u64()); return Ver(a, b2, c); }
 
 void put_prov(std::vector<std::uint8_t>& b, const Provenance& p) { put_u8(b, static_cast<std::uint8_t>(p.kind)); put_str(b, p.source); put_u64(b, static_cast<std::uint64_t>(p.timestamp_ms)); put_str(b, p.digest); }
-Provenance get_prov(R& r) { Provenance p; p.kind = static_cast<EvidenceKind>(r.u8()); p.source = r.str(); p.timestamp_ms = static_cast<std::int64_t>(r.u64()); p.digest = r.str(); return p; }
+Provenance get_prov(R& r) { Provenance p; p.kind = get_enum(r, EvidenceKind::UNKNOWN); p.source = r.str(); p.timestamp_ms = static_cast<std::int64_t>(r.u64()); p.digest = r.str(); return p; }
 
 void put_capval(std::vector<std::uint8_t>& b, const CapabilityValue& cv) {
   put_u8(b, static_cast<std::uint8_t>(cv.kind)); put_u8(b, cv.boolean ? 1 : 0); put_u64(b, static_cast<std::uint64_t>(cv.integer)); put_f64(b, cv.real); put_u8(b, cv.has_min ? 1 : 0); put_u8(b, cv.has_max ? 1 : 0); put_f64(b, cv.range_min); put_f64(b, cv.range_max); put_str(b, cv.string);
   put_u32(b, static_cast<std::uint32_t>(cv.structured.size()));
   for (size_t i = 0; i < cv.structured.size(); ++i) { put_str(b, cv.structured[i].first); put_capval(b, cv.structured[i].second); }
 }
-CapabilityValue get_capval(R& r) {
-  CapabilityValue cv; cv.kind = static_cast<CapabilityValueKind>(r.u8()); cv.boolean = r.u8() != 0; cv.integer = static_cast<std::int64_t>(r.u64()); cv.real = r.f64(); cv.has_min = r.u8() != 0; cv.has_max = r.u8() != 0; cv.range_min = r.f64(); cv.range_max = r.f64(); cv.string = r.str();
+CapabilityValue get_capval(R& r, int depth = 0) {
+  constexpr int kMaxValueDepth = 16;  // as in register_capability
+  if (depth > kMaxValueDepth) { r.ok = false; return {}; }
+  CapabilityValue cv; cv.kind = get_enum(r, CapabilityValueKind::UNKNOWN); cv.boolean = r.u8() != 0; cv.integer = static_cast<std::int64_t>(r.u64()); cv.real = r.f64(); cv.has_min = r.u8() != 0; cv.has_max = r.u8() != 0; cv.range_min = r.f64(); cv.range_max = r.f64(); cv.string = r.str();
   std::uint32_t len = r.u32(); if (len > 4096) { r.ok = false; return cv; }
-  for (std::uint32_t i = 0; i < len; ++i) { std::string k = r.str(); CapabilityValue v = get_capval(r); cv.structured.emplace_back(std::move(k), std::move(v)); }
+  for (std::uint32_t i = 0; i < len && r.ok; ++i) { std::string k = r.str(); CapabilityValue v = get_capval(r, depth + 1); cv.structured.emplace_back(std::move(k), std::move(v)); }
   return cv;
 }
 
@@ -75,10 +101,10 @@ void put_servicedesc(std::vector<std::uint8_t>& b, const ServiceDescriptor& s) {
   put_id(b, s.compatibility_ref.value()); put_id(b, s.policy_generation.value()); put_prov(b, s.provenance); put_str(b, s.semantic_digest);
 }
 ServiceDescriptor get_servicedesc(R& r) {
-  ServiceDescriptor s; s.service_id = ServiceId(get_id(r)); s.kind = static_cast<ServiceKind>(r.u8()); s.name = r.str(); s.generation = ServiceGeneration(get_id(r)); s.owner = OwnerId(get_id(r)); s.lifecycle = static_cast<Lifecycle>(r.u8());
+  ServiceDescriptor s; s.service_id = ServiceId(get_id(r)); s.kind = get_enum(r, ServiceKind::UNKNOWN); s.name = r.str(); s.generation = ServiceGeneration(get_id(r)); s.owner = OwnerId(get_id(r)); s.lifecycle = get_enum(r, Lifecycle::FAILED);
   s.version = get_version(r); s.api_version = get_sv<ApiVersion>(r); s.abi_version = get_sv<AbiVersion>(r);
-  std::uint32_t nr = r.u32(); if (nr > 256) r.ok = false; for (std::uint32_t i = 0; i < nr && r.ok; ++i) s.required_capabilities.push_back(static_cast<CapabilityKind>(r.u8()));
-  std::uint32_t no = r.u32(); if (no > 256) r.ok = false; for (std::uint32_t i = 0; i < no && r.ok; ++i) s.optional_capabilities.push_back(static_cast<CapabilityKind>(r.u8()));
+  std::uint32_t nr = r.u32(); if (nr > 256) r.ok = false; for (std::uint32_t i = 0; i < nr && r.ok; ++i) s.required_capabilities.push_back(get_enum(r, CapabilityKind::UNKNOWN));
+  std::uint32_t no = r.u32(); if (no > 256) r.ok = false; for (std::uint32_t i = 0; i < no && r.ok; ++i) s.optional_capabilities.push_back(get_enum(r, CapabilityKind::UNKNOWN));
   std::uint32_t np = r.u32(); if (np > 256) r.ok = false; for (std::uint32_t i = 0; i < np && r.ok; ++i) s.protocol_requirements.push_back(ProtocolId(get_id(r)));
   s.compatibility_ref = CompatibilityId(get_id(r)); s.policy_generation = PolicyGeneration(get_id(r)); s.provenance = get_prov(r); s.semantic_digest = r.str();
   return s;
@@ -103,8 +129,8 @@ ServiceInstance get_instance(R& r) {
   std::uint32_t ne = r.u32(); if (ne > 4096) r.ok = false; for (std::uint32_t k = 0; k < ne && r.ok; ++k) i.endpoints.push_back(EndpointId(get_id(r)));
   std::uint32_t np = r.u32(); if (np > 4096) r.ok = false; for (std::uint32_t k = 0; k < np && r.ok; ++k) i.protocols.push_back(ProtocolId(get_id(r)));
   std::uint32_t nc = r.u32(); if (nc > 4096) r.ok = false; for (std::uint32_t k = 0; k < nc && r.ok; ++k) i.capabilities.push_back(CapabilityId(get_id(r)));
-  i.health = static_cast<Health>(r.u8()); i.readiness = static_cast<Readiness>(r.u8()); i.freshness = static_cast<Freshness>(r.u8()); i.reachability = static_cast<Reachability>(r.u8());
-  i.lease = LeaseId(get_id(r)); i.lifecycle = static_cast<Lifecycle>(r.u8()); i.version = get_version(r); i.compatibility_ref = CompatibilityId(get_id(r)); i.authority_generation = AuthorityGeneration(get_id(r));
+  i.health = get_enum(r, Health::UNKNOWN); i.readiness = get_enum(r, Readiness::UNKNOWN); i.freshness = get_enum(r, Freshness::UNKNOWN); i.reachability = get_enum(r, Reachability::UNKNOWN);
+  i.lease = LeaseId(get_id(r)); i.lifecycle = get_enum(r, Lifecycle::FAILED); i.version = get_version(r); i.compatibility_ref = CompatibilityId(get_id(r)); i.authority_generation = AuthorityGeneration(get_id(r));
   i.registered_ms = static_cast<std::int64_t>(r.u64()); i.updated_ms = static_cast<std::int64_t>(r.u64()); i.expires_ms = static_cast<std::int64_t>(r.u64());
   i.provenance = get_prov(r); i.semantic_digest = r.str();
   return i;
@@ -120,7 +146,7 @@ void put_runtime(std::vector<std::uint8_t>& b, const RuntimeDescriptor& rt) {
   put_str(b, rt.architecture); put_str(b, rt.device_constraint); put_prov(b, rt.provenance); put_id(b, rt.node.value()); put_id(b, rt.owner_worker.value()); put_id(b, rt.owner_boot.value());
 }
 RuntimeDescriptor get_runtime(R& r) {
-  RuntimeDescriptor rt; rt.runtime_id = RuntimeId(get_id(r)); rt.runtime_instance = RuntimeInstanceId(get_id(r)); rt.generation = RuntimeGeneration(get_id(r)); rt.kind = static_cast<RuntimeKind>(r.u8());
+  RuntimeDescriptor rt; rt.runtime_id = RuntimeId(get_id(r)); rt.runtime_instance = RuntimeInstanceId(get_id(r)); rt.generation = RuntimeGeneration(get_id(r)); rt.kind = get_enum(r, RuntimeKind::UNKNOWN);
   rt.name = r.str(); rt.family = r.str(); rt.version = get_version(r); rt.api_version = get_sv<ApiVersion>(r); rt.abi_version = get_sv<AbiVersion>(r);
   rt.build_identity = r.str(); rt.compiler_identity = r.str();
   std::uint32_t n1 = r.u32(); if (n1 > 4096) r.ok = false; for (std::uint32_t k = 0; k < n1 && r.ok; ++k) rt.supported_protocols.push_back(ProtocolId(get_id(r)));
@@ -138,8 +164,8 @@ void put_endpoint(std::vector<std::uint8_t>& b, const EndpointDescriptor& e) {
 }
 EndpointDescriptor get_endpoint(R& r) {
   EndpointDescriptor e; e.endpoint_id = EndpointId(get_id(r)); e.service_instance = ServiceInstanceId(get_id(r)); e.generation = EndpointGeneration(get_id(r)); e.protocol = ProtocolId(get_id(r)); e.locator.text = r.str();
-  e.transport = static_cast<TransportKind>(r.u8()); e.port = static_cast<std::uint16_t>(r.u32()); e.security = static_cast<EndpointSecurity>(r.u8());
-  e.health = static_cast<Health>(r.u8()); e.reachability = static_cast<Reachability>(r.u8()); e.freshness = static_cast<Freshness>(r.u8());
+  e.transport = get_enum(r, TransportKind::UNKNOWN); e.port = static_cast<std::uint16_t>(r.u32()); e.security = get_enum(r, EndpointSecurity::UNKNOWN);
+  e.health = get_enum(r, Health::UNKNOWN); e.reachability = get_enum(r, Reachability::UNKNOWN); e.freshness = get_enum(r, Freshness::UNKNOWN);
   e.provenance = get_prov(r); e.authority_generation = AuthorityGeneration(get_id(r));
   return e;
 }
@@ -151,7 +177,7 @@ void put_protocol(std::vector<std::uint8_t>& b, const ProtocolDescriptor& p) {
 }
 ProtocolDescriptor get_protocol(R& r) {
   ProtocolDescriptor p; p.protocol_id = ProtocolId(get_id(r)); p.name = r.str(); p.generation = ProtocolGeneration(get_id(r)); p.version = get_sv<ProtocolVersion>(r); p.compatibility_min = get_sv<ProtocolVersion>(r); p.framing = r.str();
-  std::uint32_t n = r.u32(); if (n > 256) r.ok = false; for (std::uint32_t k = 0; k < n && r.ok; ++k) p.required_capabilities.push_back(static_cast<CapabilityKind>(r.u8()));
+  std::uint32_t n = r.u32(); if (n > 256) r.ok = false; for (std::uint32_t k = 0; k < n && r.ok; ++k) p.required_capabilities.push_back(get_enum(r, CapabilityKind::UNKNOWN));
   p.max_payload = static_cast<std::int64_t>(r.u64()); p.provenance = get_prov(r);
   return p;
 }
@@ -162,9 +188,9 @@ void put_backend(std::vector<std::uint8_t>& b, const BackendDescriptor& bd) {
   put_version(b, bd.version); put_u8(b, static_cast<std::uint8_t>(bd.health)); put_u8(b, static_cast<std::uint8_t>(bd.readiness)); put_u8(b, static_cast<std::uint8_t>(bd.freshness)); put_prov(b, bd.provenance);
 }
 BackendDescriptor get_backend(R& r) {
-  BackendDescriptor bd; bd.backend_id = BackendId(get_id(r)); bd.kind = static_cast<BackendKind>(r.u8()); bd.generation = BackendGeneration(get_id(r)); bd.runtime_binding = RuntimeInstanceId(get_id(r));
+  BackendDescriptor bd; bd.backend_id = BackendId(get_id(r)); bd.kind = get_enum(r, BackendKind::UNKNOWN); bd.generation = BackendGeneration(get_id(r)); bd.runtime_binding = RuntimeInstanceId(get_id(r));
   std::uint32_t n = r.u32(); if (n > 4096) r.ok = false; for (std::uint32_t k = 0; k < n && r.ok; ++k) bd.capabilities.push_back(CapabilityId(get_id(r)));
-  bd.version = get_version(r); bd.health = static_cast<Health>(r.u8()); bd.readiness = static_cast<Readiness>(r.u8()); bd.freshness = static_cast<Freshness>(r.u8()); bd.provenance = get_prov(r);
+  bd.version = get_version(r); bd.health = get_enum(r, Health::UNKNOWN); bd.readiness = get_enum(r, Readiness::UNKNOWN); bd.freshness = get_enum(r, Freshness::UNKNOWN); bd.provenance = get_prov(r);
   return bd;
 }
 
@@ -174,7 +200,7 @@ void put_device(std::vector<std::uint8_t>& b, const DeviceDescriptor& d) {
 }
 DeviceDescriptor get_device(R& r) {
   DeviceDescriptor d; d.device_id = DeviceId(get_id(r)); d.generation = DeviceGeneration(get_id(r)); d.name = r.str(); d.vendor = r.str(); d.architecture = r.str(); d.compute_capability = r.str();
-  d.total_memory = static_cast<std::int64_t>(r.u64()); d.free_memory = static_cast<std::int64_t>(r.u64()); d.backend_binding = r.str(); d.provenance = get_prov(r); d.freshness = static_cast<Freshness>(r.u8()); d.health = static_cast<Health>(r.u8());
+  d.total_memory = static_cast<std::int64_t>(r.u64()); d.free_memory = static_cast<std::int64_t>(r.u64()); d.backend_binding = r.str(); d.provenance = get_prov(r); d.freshness = get_enum(r, Freshness::UNKNOWN); d.health = get_enum(r, Health::UNKNOWN);
   return d;
 }
 
@@ -185,10 +211,10 @@ void put_capability(std::vector<std::uint8_t>& b, const CapabilityDescriptor& c)
   put_prov(b, c.provenance); put_u8(b, static_cast<std::uint8_t>(c.freshness)); put_id(b, c.authority_generation.value());
 }
 CapabilityDescriptor get_capability(R& r) {
-  CapabilityDescriptor c; c.capability_id = CapabilityId(get_id(r)); c.kind = static_cast<CapabilityKind>(r.u8()); c.generation = CapabilityGeneration(get_id(r)); c.version = get_version(r); c.value = get_capval(r);
+  CapabilityDescriptor c; c.capability_id = CapabilityId(get_id(r)); c.kind = get_enum(r, CapabilityKind::UNKNOWN); c.generation = CapabilityGeneration(get_id(r)); c.version = get_version(r); c.value = get_capval(r);
   std::uint32_t na = r.u32(); if (na > 256) r.ok = false; for (std::uint32_t k = 0; k < na && r.ok; ++k) c.attributes.push_back(r.str());
   std::uint32_t nc = r.u32(); if (nc > 256) r.ok = false; for (std::uint32_t k = 0; k < nc && r.ok; ++k) c.constraints.push_back(r.str());
-  c.provenance = get_prov(r); c.freshness = static_cast<Freshness>(r.u8()); c.authority_generation = AuthorityGeneration(get_id(r));
+  c.provenance = get_prov(r); c.freshness = get_enum(r, Freshness::UNKNOWN); c.authority_generation = AuthorityGeneration(get_id(r));
   return c;
 }
 
@@ -206,7 +232,7 @@ NodeDescriptor get_node(R& r) {
   std::uint32_t k2 = r.u32(); if (k2 > 4096) r.ok = false; for (std::uint32_t i = 0; i < k2 && r.ok; ++i) n.service_instances.push_back(ServiceInstanceId(get_id(r)));
   std::uint32_t k3 = r.u32(); if (k3 > 4096) r.ok = false; for (std::uint32_t i = 0; i < k3 && r.ok; ++i) n.devices.push_back(DeviceId(get_id(r)));
   std::uint32_t k4 = r.u32(); if (k4 > 4096) r.ok = false; for (std::uint32_t i = 0; i < k4 && r.ok; ++i) n.backends.push_back(BackendId(get_id(r)));
-  n.health = static_cast<Health>(r.u8()); n.readiness = static_cast<Readiness>(r.u8()); n.freshness = static_cast<Freshness>(r.u8()); n.reachability = static_cast<Reachability>(r.u8()); n.provenance = get_prov(r);
+  n.health = get_enum(r, Health::UNKNOWN); n.readiness = get_enum(r, Readiness::UNKNOWN); n.freshness = get_enum(r, Freshness::UNKNOWN); n.reachability = get_enum(r, Reachability::UNKNOWN); n.provenance = get_prov(r);
   return n;
 }
 
@@ -217,7 +243,7 @@ void put_lease(std::vector<std::uint8_t>& b, const LeaseDescriptor& l) {
 }
 LeaseDescriptor get_lease(R& r) {
   LeaseDescriptor l; l.lease_id = LeaseId(get_id(r)); l.generation = LeaseGeneration(get_id(r)); l.service_instance = ServiceInstanceId(get_id(r)); l.boot = WorkerBootId(get_id(r));
-  l.issued_ms = static_cast<std::int64_t>(r.u64()); l.renew_interval_ms = static_cast<std::int64_t>(r.u64()); l.renewal_policy = static_cast<LeaseRenewalPolicy>(r.u8()); l.state = static_cast<LeaseState>(r.u8());
+  l.issued_ms = static_cast<std::int64_t>(r.u64()); l.renew_interval_ms = static_cast<std::int64_t>(r.u64()); l.renewal_policy = get_enum(r, LeaseRenewalPolicy::UNKNOWN); l.state = get_enum(r, LeaseState::UNKNOWN);
   l.expires_ms = static_cast<std::int64_t>(r.u64()); l.provenance = get_prov(r); l.authority_generation = AuthorityGeneration(get_id(r));
   return l;
 }
@@ -244,7 +270,7 @@ void put_compat(std::vector<std::uint8_t>& b, const CompatibilityRecord& c) {
   put_id(b, c.compatibility_id.value()); put_id(b, c.generation.value()); put_u8(b, static_cast<std::uint8_t>(c.outcome)); put_u8(b, static_cast<std::uint8_t>(c.freshness)); put_prov(b, c.provenance);
 }
 CompatibilityRecord get_compat(R& r) {
-  CompatibilityRecord c; c.compatibility_id = CompatibilityId(get_id(r)); c.generation = CompatibilityGeneration(get_id(r)); c.outcome = static_cast<CompatibilityOutcome>(r.u8()); c.freshness = static_cast<Freshness>(r.u8()); c.provenance = get_prov(r);
+  CompatibilityRecord c; c.compatibility_id = CompatibilityId(get_id(r)); c.generation = CompatibilityGeneration(get_id(r)); c.outcome = get_enum(r, CompatibilityOutcome::UNKNOWN); c.freshness = get_enum(r, Freshness::UNKNOWN); c.provenance = get_prov(r);
   return c;
 }
 
@@ -345,37 +371,57 @@ void Registry::load_from(const std::uint8_t* data, std::size_t size) {
   std::uint32_t n_ih = rd_count(); std::uint32_t n_rh = rd_count(); std::uint32_t n_eh = rd_count(); std::uint32_t n_ch = rd_count();
   if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "impossible counts");
 
-  services_.clear(); instances_.clear(); runtimes_.clear(); runtime_instances_.clear(); endpoints_.clear(); protocols_.clear();
-  backends_.clear(); devices_.clear(); capabilities_.clear(); nodes_.clear(); leases_.clear(); tombstones_.clear();
-  compat_records_.clear(); invalidations_.clear(); instance_history_.clear(); runtime_history_.clear(); endpoint_history_.clear(); capability_history_.clear();
+  // Read and checked aside: refused input leaves this registry as it is.
+  Registry next(options_);
 
-  for (std::uint32_t i = 0; i < n_services; ++i) { ServiceDescriptor s = get_servicedesc(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed service record"); if (services_.count(s.service_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate service identity"); if (static_cast<std::uint8_t>(s.kind) > 16) throw RegistryError(ErrorKind::MALFORMED, "invalid service kind"); services_[s.service_id] = s; }
-  for (std::uint32_t i = 0; i < n_instances; ++i) { ServiceInstance in = get_instance(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed instance record"); if (instances_.count(in.instance_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate instance identity"); instances_[in.instance_id] = in; }
-  for (std::uint32_t i = 0; i < n_runtimes; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed runtime record"); if (runtimes_.count(rt.runtime_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate runtime identity"); runtimes_[rt.runtime_id] = rt; }
-  for (std::uint32_t i = 0; i < n_rtinst; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed runtime instance record"); if (runtime_instances_.count(rt.runtime_instance)) throw RegistryError(ErrorKind::MALFORMED, "duplicate runtime instance identity"); runtime_instances_[rt.runtime_instance] = rt; }
-  for (std::uint32_t i = 0; i < n_endpoints; ++i) { EndpointDescriptor e = get_endpoint(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed endpoint record"); if (endpoints_.count(e.endpoint_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate endpoint identity"); endpoints_[e.endpoint_id] = e; }
-  for (std::uint32_t i = 0; i < n_protocols; ++i) { ProtocolDescriptor p = get_protocol(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed protocol record"); if (protocols_.count(p.protocol_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate protocol identity"); protocols_[p.protocol_id] = p; }
-  for (std::uint32_t i = 0; i < n_backends; ++i) { BackendDescriptor bd = get_backend(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed backend record"); if (backends_.count(bd.backend_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate backend identity"); backends_[bd.backend_id] = bd; }
-  for (std::uint32_t i = 0; i < n_devices; ++i) { DeviceDescriptor d = get_device(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed device record"); if (devices_.count(d.device_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate device identity"); devices_[d.device_id] = d; }
-  for (std::uint32_t i = 0; i < n_capabilities; ++i) { CapabilityDescriptor c = get_capability(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed capability record"); if (capabilities_.count(c.capability_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate capability identity"); capabilities_[c.capability_id] = c; }
-  for (std::uint32_t i = 0; i < n_nodes; ++i) { NodeDescriptor n = get_node(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed node record"); if (nodes_.count(n.node_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate node identity"); nodes_[n.node_id] = n; }
-  for (std::uint32_t i = 0; i < n_leases; ++i) { LeaseDescriptor l = get_lease(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed lease record"); if (leases_.count(l.lease_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate lease identity"); leases_[l.lease_id] = l; }
-  for (std::uint32_t i = 0; i < n_tombstones; ++i) { TombstoneRecord t = get_tombstone(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed tombstone record"); if (tombstones_.count(t.tombstone_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate tombstone identity"); tombstones_[t.tombstone_id] = t; }
-  for (std::uint32_t i = 0; i < n_compat; ++i) { CompatibilityRecord c = get_compat(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed compatibility record"); if (compat_records_.count(c.compatibility_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate compatibility identity"); compat_records_[c.compatibility_id] = c; }
-  for (std::uint32_t i = 0; i < n_invalidations; ++i) { InvalidationRecord iv = get_invalidation(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed invalidation record"); invalidations_.push_back(iv); }
-  for (std::uint32_t i = 0; i < n_ih; ++i) { ServiceInstance in = get_instance(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history instance"); instance_history_.push_back(in); }
-  for (std::uint32_t i = 0; i < n_rh; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history runtime"); runtime_history_.push_back(rt); }
-  for (std::uint32_t i = 0; i < n_eh; ++i) { EndpointDescriptor e = get_endpoint(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history endpoint"); endpoint_history_.push_back(e); }
-  for (std::uint32_t i = 0; i < n_ch; ++i) { CapabilityDescriptor c = get_capability(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history capability"); capability_history_.push_back(c); }
+  for (std::uint32_t i = 0; i < n_services; ++i) { ServiceDescriptor s = get_servicedesc(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed service record"); if (next.services_.count(s.service_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate service identity"); next.services_[s.service_id] = s; }
+  for (std::uint32_t i = 0; i < n_instances; ++i) { ServiceInstance in = get_instance(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed instance record"); if (next.instances_.count(in.instance_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate instance identity"); next.instances_[in.instance_id] = in; }
+  for (std::uint32_t i = 0; i < n_runtimes; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed runtime record"); if (next.runtimes_.count(rt.runtime_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate runtime identity"); next.runtimes_[rt.runtime_id] = rt; }
+  for (std::uint32_t i = 0; i < n_rtinst; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed runtime instance record"); if (next.runtime_instances_.count(rt.runtime_instance)) throw RegistryError(ErrorKind::MALFORMED, "duplicate runtime instance identity"); next.runtime_instances_[rt.runtime_instance] = rt; }
+  for (std::uint32_t i = 0; i < n_endpoints; ++i) { EndpointDescriptor e = get_endpoint(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed endpoint record"); if (next.endpoints_.count(e.endpoint_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate endpoint identity"); next.endpoints_[e.endpoint_id] = e; }
+  for (std::uint32_t i = 0; i < n_protocols; ++i) { ProtocolDescriptor p = get_protocol(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed protocol record"); if (next.protocols_.count(p.protocol_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate protocol identity"); next.protocols_[p.protocol_id] = p; }
+  for (std::uint32_t i = 0; i < n_backends; ++i) { BackendDescriptor bd = get_backend(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed backend record"); if (next.backends_.count(bd.backend_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate backend identity"); next.backends_[bd.backend_id] = bd; }
+  for (std::uint32_t i = 0; i < n_devices; ++i) { DeviceDescriptor d = get_device(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed device record"); if (next.devices_.count(d.device_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate device identity"); next.devices_[d.device_id] = d; }
+  for (std::uint32_t i = 0; i < n_capabilities; ++i) { CapabilityDescriptor c = get_capability(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed capability record"); if (next.capabilities_.count(c.capability_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate capability identity"); next.capabilities_[c.capability_id] = c; }
+  for (std::uint32_t i = 0; i < n_nodes; ++i) { NodeDescriptor n = get_node(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed node record"); if (next.nodes_.count(n.node_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate node identity"); next.nodes_[n.node_id] = n; }
+  for (std::uint32_t i = 0; i < n_leases; ++i) { LeaseDescriptor l = get_lease(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed lease record"); if (next.leases_.count(l.lease_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate lease identity"); next.leases_[l.lease_id] = l; }
+  for (std::uint32_t i = 0; i < n_tombstones; ++i) { TombstoneRecord t = get_tombstone(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed tombstone record"); if (next.tombstones_.count(t.tombstone_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate tombstone identity"); next.tombstones_[t.tombstone_id] = t; }
+  for (std::uint32_t i = 0; i < n_compat; ++i) { CompatibilityRecord c = get_compat(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed compatibility record"); if (next.compat_records_.count(c.compatibility_id)) throw RegistryError(ErrorKind::MALFORMED, "duplicate compatibility identity"); next.compat_records_[c.compatibility_id] = c; }
+  for (std::uint32_t i = 0; i < n_invalidations; ++i) { InvalidationRecord iv = get_invalidation(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed invalidation record"); next.invalidations_.push_back(iv); }
+  for (std::uint32_t i = 0; i < n_ih; ++i) { ServiceInstance in = get_instance(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history instance"); next.instance_history_.push_back(in); }
+  for (std::uint32_t i = 0; i < n_rh; ++i) { RuntimeDescriptor rt = get_runtime(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history runtime"); next.runtime_history_.push_back(rt); }
+  for (std::uint32_t i = 0; i < n_eh; ++i) { EndpointDescriptor e = get_endpoint(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history endpoint"); next.endpoint_history_.push_back(e); }
+  for (std::uint32_t i = 0; i < n_ch; ++i) { CapabilityDescriptor c = get_capability(r); if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "malformed history capability"); next.capability_history_.push_back(c); }
   if (!r.ok) throw RegistryError(ErrorKind::MALFORMED, "truncated/malformed persistence record");
   if (r.pos != content_len) throw RegistryError(ErrorKind::MALFORMED, "trailing garbage in persistence");
+  const auto within = [](const auto& map, std::uint64_t highest, const char* what) {
+    for (const auto& kv : map)
+      if (kv.second.generation.value() > highest) throw RegistryError(ErrorKind::MALFORMED, std::string("generation regression: ") + what);
+  };
+  within(next.services_, s_gen, "service"); within(next.runtime_instances_, rt_gen, "runtime"); within(next.endpoints_, ep_gen, "endpoint");
+  within(next.protocols_, pr_gen, "protocol"); within(next.backends_, b_gen, "backend"); within(next.devices_, d_gen, "device");
+  within(next.capabilities_, c_gen, "capability"); within(next.nodes_, n_gen, "node"); within(next.leases_, l_gen, "lease");
+  for (const auto& kv : next.instances_) {
+    if (next.services_.count(kv.second.service_id) == 0) throw RegistryError(ErrorKind::MALFORMED, "instance of an unknown service");
+    for (EndpointId eid : kv.second.endpoints) if (next.endpoints_.count(eid) == 0) throw RegistryError(ErrorKind::MALFORMED, "instance with an unknown endpoint");
+  }
 
-  authority_.epoch = CoordinatorEpoch{epoch}; authority_.registry_generation = RegistryGeneration{reg_gen}; authority_.record_generation = RecordGeneration{rec_gen};
+  services_ = std::move(next.services_); instances_ = std::move(next.instances_); runtimes_ = std::move(next.runtimes_);
+  runtime_instances_ = std::move(next.runtime_instances_); endpoints_ = std::move(next.endpoints_); protocols_ = std::move(next.protocols_);
+  backends_ = std::move(next.backends_); devices_ = std::move(next.devices_); capabilities_ = std::move(next.capabilities_);
+  nodes_ = std::move(next.nodes_); leases_ = std::move(next.leases_); tombstones_ = std::move(next.tombstones_);
+  compat_records_ = std::move(next.compat_records_); invalidations_ = std::move(next.invalidations_);
+  instance_history_ = std::move(next.instance_history_); runtime_history_ = std::move(next.runtime_history_);
+  endpoint_history_ = std::move(next.endpoint_history_); capability_history_ = std::move(next.capability_history_);
+  asserted_by_.clear();
+
+  // An epoch, a boot or an id that this registry has used is not used again.
+  authority_.epoch = std::max(authority_.epoch, CoordinatorEpoch{epoch}); authority_.registry_generation = RegistryGeneration{reg_gen}; authority_.record_generation = RecordGeneration{rec_gen};
   authority_.service_gen = ServiceGeneration{s_gen}; authority_.instance_gen = ServiceInstanceGeneration{i_gen}; authority_.runtime_gen = RuntimeGeneration{rt_gen}; authority_.runtime_instance_gen = RuntimeInstanceGeneration{rti_gen};
   authority_.endpoint_gen = EndpointGeneration{ep_gen}; authority_.protocol_gen = ProtocolGeneration{pr_gen}; authority_.backend_gen = BackendGeneration{b_gen}; authority_.device_gen = DeviceGeneration{d_gen};
   authority_.capability_gen = CapabilityGeneration{c_gen}; authority_.lease_gen = LeaseGeneration{l_gen}; authority_.node_gen = NodeGeneration{n_gen}; authority_.compat_gen = CompatibilityGeneration{cmp_gen};
   authority_.trust_gen = TrustGeneration{t_gen}; authority_.authority_gen = AuthorityGeneration{au_gen};
-  next_boot_ = nb; next_id_ = nid;
+  next_boot_ = std::max(next_boot_, nb); next_id_ = std::max(next_id_, nid);
 
   // Recovery: clear live process authority; require revalidation of physical
   // liveness. Unlike a coordinator bootstrap, this does not advance the epoch,
@@ -383,52 +429,93 @@ void Registry::load_from(const std::uint8_t* data, std::size_t size) {
   authority_.live_boots.clear();
   authority_.current_boot.clear();
   authority_.boot_worker.clear();
-  for (auto& kv : instances_) {
-    ServiceInstance& inst = kv.second;
-    if (inst.lifecycle == Lifecycle::AVAILABLE || inst.lifecycle == Lifecycle::DEGRADED ||
-        inst.lifecycle == Lifecycle::UNREADY) {
-      inst.freshness = Freshness::REVALIDATION_REQUIRED;
-      inst.reachability = Reachability::REVALIDATION_REQUIRED;
-      if (inst.lifecycle == Lifecycle::AVAILABLE || inst.lifecycle == Lifecycle::DEGRADED) inst.lifecycle = Lifecycle::UNREADY;
-    }
-    inst.updated_ms = 0;
-  }
-  for (auto& kv : endpoints_) {
-    EndpointDescriptor& ep = kv.second;
-    if (ep.transport == TransportKind::IN_PROCESS || ep.transport == TransportKind::LOCAL_IPC) {
-      ep.freshness = Freshness::REVALIDATION_REQUIRED; ep.reachability = Reachability::REVALIDATION_REQUIRED;
-    } else if (ep.transport == TransportKind::TCP) { ep.reachability = Reachability::REVALIDATION_REQUIRED; }
-  }
-  for (auto& kv : capabilities_) {
-    CapabilityDescriptor& c = kv.second;
-    if (c.freshness == Freshness::CURRENT && c.provenance.is_physical()) c.freshness = Freshness::REVALIDATION_REQUIRED;
-  }
-  for (auto& kv : leases_) {
-    LeaseDescriptor& l = kv.second;
-    if (l.state == LeaseState::ACTIVE) l.state = LeaseState::REVALIDATION_REQUIRED;
-  }
+  require_revalidation();
   rebuild_indexes();
 
-  // Rebuild accounting from canonical records.
+  // The totals follow from the records.
   accounting_ = Accounting{};
-  accounting_.services = static_cast<std::int64_t>(services_.size());
-  accounting_.service_instances = static_cast<std::int64_t>(instances_.size());
-  accounting_.runtimes = static_cast<std::int64_t>(runtimes_.size());
-  accounting_.runtime_instances = static_cast<std::int64_t>(runtime_instances_.size());
-  accounting_.nodes = static_cast<std::int64_t>(nodes_.size());
-  accounting_.endpoints = static_cast<std::int64_t>(endpoints_.size());
-  accounting_.protocols = static_cast<std::int64_t>(protocols_.size());
-  accounting_.backends = static_cast<std::int64_t>(backends_.size());
-  accounting_.devices = static_cast<std::int64_t>(devices_.size());
-  accounting_.capabilities = static_cast<std::int64_t>(capabilities_.size());
-  accounting_.leases = static_cast<std::int64_t>(leases_.size());
-  accounting_.available_instances = 0; accounting_.stale_instances = 0; accounting_.unreachable_instances = 0;
-  for (const auto& kv : instances_) { if (kv.second.lifecycle == Lifecycle::AVAILABLE) ++accounting_.available_instances; else if (kv.second.lifecycle == Lifecycle::STALE) ++accounting_.stale_instances; else if (kv.second.lifecycle == Lifecycle::UNREACHABLE) ++accounting_.unreachable_instances; }
+  accounting_.invalidations = static_cast<std::int64_t>(invalidations_.size());
+  accounting_.tombstones = static_cast<std::int64_t>(tombstones_.size());
+  accounting_dirty_ = true;
 }
 
 void serialize_registry(const Registry& reg, std::vector<std::uint8_t>& out) { reg.serialize_to(out); }
 std::string registry_semantic_digest(const Registry& reg) { return reg.semantic_digest(); }
 void load_registry(Registry& reg, const std::uint8_t* data, std::size_t size) { reg.load_from(data, size); }
+
+namespace {
+
+bool write_and_flush(const std::filesystem::path& path, const std::vector<std::uint8_t>& data) {
+#ifdef _WIN32
+  HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  bool ok = true;
+  for (std::size_t done = 0; ok && done < data.size();) {
+    const std::size_t left = data.size() - done;
+    const DWORD part = left > (1u << 30) ? (1u << 30) : static_cast<DWORD>(left);
+    DWORD written = 0;
+    ok = ::WriteFile(h, data.data() + done, part, &written, nullptr) != 0 && written == part;
+    done += written;
+  }
+  ok = ok && ::FlushFileBuffers(h) != 0;
+  return ::CloseHandle(h) != 0 && ok;
+#else
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) return false;
+  bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+  ok = std::fflush(f) == 0 && ok;
+  ok = ::fsync(::fileno(f)) == 0 && ok;
+  return std::fclose(f) == 0 && ok;
+#endif
+}
+
+bool replace_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+#ifdef _WIN32
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) return true;
+    // Another process that has the file open delays the replacement.
+    const DWORD code = ::GetLastError();
+    if (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED) return false;
+    ::Sleep(10);
+  }
+  return false;
+#else
+  std::error_code ec;
+  std::filesystem::rename(from, to, ec);
+  return !ec;
+#endif
+}
+
+unsigned long process_number() {
+#ifdef _WIN32
+  return ::GetCurrentProcessId();
+#else
+  return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+}  // namespace
+
+void save_registry(const Registry& reg, const std::string& path) {
+  const std::vector<std::uint8_t> bytes = reg.serialize();
+  Registry().load_from(bytes);  // nothing replaces a good file that could not be recovered itself
+  static std::atomic<unsigned long> counter{0};
+  std::filesystem::path tmp(path);
+  tmp += "." + std::to_string(process_number()) + "-" + std::to_string(++counter) + ".tmp";
+  if (!write_and_flush(tmp, bytes) || !replace_file(tmp, path)) {
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    throw RegistryError(ErrorKind::INTERNAL, "cannot write " + path);
+  }
+}
+
+void recover_registry(Registry& reg, const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw RegistryError(ErrorKind::MALFORMED, "cannot open " + path);
+  const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (in.bad()) throw RegistryError(ErrorKind::MALFORMED, "cannot read " + path);
+  reg.load_from(bytes);
+}
 
 void Registry::load_from(const std::vector<std::uint8_t>& data) { load_from(data.data(), data.size()); }
 

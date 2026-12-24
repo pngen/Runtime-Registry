@@ -2,10 +2,12 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <runtimeregistry/registry.hpp>
 #include <runtimeregistry/selection.hpp>
+#include <runtimeregistry/tcp.hpp>
 
 using namespace runtimeregistry;
 
@@ -27,9 +29,14 @@ int main() {
   cudaError_t ce = cudaGetDeviceCount(&dev_count);
   check(ce == cudaSuccess, "cudaGetDeviceCount succeeded");
   check(dev_count >= 1, "at least one CUDA device present");
+  if (g_fail != 0) { std::fflush(stdout); return 1; }
   cudaDeviceProp prop{};
   ce = cudaGetDeviceProperties(&prop, 0);
   check(ce == cudaSuccess, "cudaGetDeviceProperties succeeded");
+  int runtime_version = 0;
+  ce = cudaRuntimeGetVersion(&runtime_version);
+  check(ce == cudaSuccess, "cudaRuntimeGetVersion succeeded");
+  const std::string cuda_version = std::to_string(runtime_version / 1000) + "." + std::to_string(runtime_version / 10 % 100) + "." + std::to_string(runtime_version % 10);
   std::printf("  device=%s compute_capability=%d.%d mem=%zu\n", prop.name, prop.major, prop.minor, (size_t)prop.totalGlobalMem);
 
   Registry reg;
@@ -40,9 +47,9 @@ int main() {
 
   RuntimeDescriptor rt;
   rt.runtime_id = RuntimeId(1); rt.runtime_instance = RuntimeInstanceId(1); rt.generation = RuntimeGeneration(1);
-  rt.kind = RuntimeKind::CUDA_RUNTIME; rt.name = "cuda-13.1"; rt.family = "cuda";
-  rt.version = SemanticVersion::parse("13.1.0").value_or(SemanticVersion{});
-  rt.api_version = ApiVersion(13, 1); rt.abi_version = AbiVersion(1, 0);
+  rt.kind = RuntimeKind::CUDA_RUNTIME; rt.name = "cuda-" + cuda_version; rt.family = "cuda";
+  rt.version = SemanticVersion::parse(cuda_version).value();
+  rt.api_version = ApiVersion(runtime_version / 1000, runtime_version / 10 % 100); rt.abi_version = AbiVersion(1, 0);
   rt.architecture = std::string("sm_") + std::to_string(prop.major) + std::to_string(prop.minor);
   rt.device_constraint = prop.name;
   rt.provenance = make_provenance(EvidenceKind::MEASURED, "cuda::driver", 0);
@@ -84,8 +91,12 @@ int main() {
   reg.register_capability(arch, env);
   check(true, "CUDA capability set advertised (MEASURED)");
 
+  TcpSocket::startup();
+  TcpServer listener;
+  TcpSocket probe;
+  check(listener.listen(0) && tcp_connect(probe, listener.port()), "loopback endpoint accepted a connection");
   EndpointDescriptor ep; ep.endpoint_id = EndpointId(1); ep.generation = EndpointGeneration(1); ep.protocol = ProtocolId(1);
-  ep.locator.text = "127.0.0.1:41817"; ep.transport = TransportKind::TCP; ep.port = 41817;
+  ep.locator.text = "127.0.0.1:" + std::to_string(listener.port()); ep.transport = TransportKind::TCP; ep.port = listener.port();
   ep.health = Health::HEALTHY; ep.reachability = Reachability::REACHABLE; ep.freshness = Freshness::CURRENT;
   ep.provenance = make_provenance(EvidenceKind::MEASURED, "cuda::probe", 0);
   reg.register_endpoint(ep, env);
@@ -116,6 +127,7 @@ int main() {
   ce = cudaMemcpy(d, host.data(), N * sizeof(float), cudaMemcpyHostToDevice); check(ce == cudaSuccess, "cudaMemcpy H2D succeeded");
   int threads = 256; int blocks = (N + threads - 1) / threads;
   rr_square_kernel<<<blocks, threads>>>(d, N);
+  ce = cudaGetLastError(); check(ce == cudaSuccess, "kernel launched");
   ce = cudaDeviceSynchronize(); check(ce == cudaSuccess, "cudaDeviceSynchronize succeeded (kernel executed)");
   std::vector<float> back(N);
   ce = cudaMemcpy(back.data(), d, N * sizeof(float), cudaMemcpyDeviceToHost); check(ce == cudaSuccess, "cudaMemcpy D2H succeeded");
@@ -143,11 +155,13 @@ int main() {
   reg.register_device(fresh_dev, fresh);
   check(true, "device generation refreshed");
   RegistryResult q2 = reg.query(q);
-  check(!q2.ranked.empty() || q2.outcome == QueryOutcome::FOUND_EXACT, "fresh discovery query succeeds after device refresh");
+  check(q2.outcome == QueryOutcome::FOUND_EXACT, "fresh discovery query succeeds after device refresh");
 
   check(reg.check_invariants().empty(), "registry invariants hold");
   check(!reg.accounting_negative(), "accounting never negative");
 
+  TcpSocket::cleanup();
   std::printf("cuda_proof: %s\n", g_fail == 0 ? "ALL PASS" : "FAILURES PRESENT");
+  if (std::fflush(stdout) != 0) return 1;
   return g_fail == 0 ? 0 : 1;
 }

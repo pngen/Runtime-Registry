@@ -85,7 +85,7 @@ struct RegistryQuery {
 // A scored candidate with named factor breakdown.
 struct CandidateScore {
   ServiceInstanceId instance_id;
-  std::vector<std::pair<SelectionFactor, double>> factors;
+  std::vector<std::pair<SelectionFactor, double>> factors;  // named parts of the total
   double total{0.0};
   int rank{0};
 };

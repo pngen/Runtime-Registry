@@ -3,6 +3,8 @@
 // authority boundary. All mutations are validated for authority before any
 // state change; no partial current registration is ever committed.
 
+#include <utility>
+#include <map>
 #include <runtimeregistry/accounting.hpp>
 #include <runtimeregistry/authority.hpp>
 #include <runtimeregistry/capability.hpp>
@@ -142,7 +144,8 @@ class Registry {
 
   // ---- State access ------------------------------------------------------
   [[nodiscard]] const RegistryAuthority& authority() const { return authority_; }
-  [[nodiscard]] const Accounting& accounting() const { return accounting_; }
+  // Totals follow from the records and are counted when they are asked for.
+  [[nodiscard]] const Accounting& accounting() const;
   [[nodiscard]] const RegistryOptions& options() const { return options_; }
 
   const ServiceInstance* find_instance(ServiceInstanceId id) const;
@@ -169,6 +172,37 @@ class Registry {
  private:
   // Core validation used by every mutating method.
   AuthorityVerdict validate_envelope(const AuthorityEnvelope& env) const;
+  // Throws, and counts the rejection, unless the envelope is current.
+  void require_authority(const AuthorityEnvelope& env);
+  [[noreturn]] void refuse(ErrorKind kind, const std::string& reason);
+  // The instance, when it is current and belongs to the envelope's incarnation.
+  ServiceInstance& owned_instance(ServiceInstanceId id, const AuthorityEnvelope& env, ErrorKind stale);
+
+  // Who last asserted a record. An incarnation that is gone does not fence the
+  // next one of the same worker, whatever generation it had reached.
+  struct Assertion { WorkerBootId boot; WorkerId worker; };
+  [[nodiscard]] bool fenced(char kind, std::uint64_t id, const AuthorityEnvelope& env,
+                            std::uint64_t offered, std::uint64_t current) const;
+  void asserted(char kind, std::uint64_t id, const AuthorityEnvelope& env);
+
+  // Whether a target named by an invalidation or a tombstone, up to a
+  // generation, is this instance or something it is made of.
+  [[nodiscard]] bool targets(const std::string& kind, const std::string& text, std::uint64_t through,
+                             const ServiceInstance& inst) const;
+  [[nodiscard]] bool invalidated(const std::string& kind, const std::string& text, std::uint64_t generation) const;
+  [[nodiscard]] std::optional<std::uint64_t> target_generation(const std::string& kind, const std::string& text) const;
+  void withdraw(const std::string& kind, const std::string& text, std::uint64_t through, Lifecycle outcome);
+  void end_instance(ServiceInstance& inst, Lifecycle outcome);
+
+  [[nodiscard]] Health effective_health(const ServiceInstance& inst) const;
+  [[nodiscard]] bool lease_valid(const ServiceInstance& inst) const;
+  [[nodiscard]] bool provides_backend(const ServiceInstance& inst, BackendKind kind) const;
+  void require_revalidation();
+  void reclassify_all();
+  void remember(const ServiceInstance& inst);
+  void remember(const RuntimeDescriptor& rt);
+  void remember(const EndpointDescriptor& ep);
+  void remember(const CapabilityDescriptor& cap);
   // Validates that a mutation references the current generation of a record.
   bool generation_is_current_generation(const AuthorityEnvelope& env,
                                         const ServiceInstance& inst) const;
@@ -182,7 +216,9 @@ class Registry {
 
   RegistryOptions options_;
   RegistryAuthority authority_;
-  Accounting accounting_;
+  mutable Accounting accounting_;
+  mutable bool accounting_dirty_{true};
+  std::map<std::pair<char, std::uint64_t>, Assertion> asserted_by_;
 
   // canonical current records
   std::unordered_map<ServiceId, ServiceDescriptor> services_;

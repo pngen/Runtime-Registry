@@ -16,5 +16,5 @@ int main() {
   std::vector<std::uint8_t> b3 = r3.serialize();
   std::printf("  recovery_idempotent=%d service_preserved=%d\n", (int)(b2==b3), (int)(r2.find_service(svc)!=nullptr));
   std::printf("  recovered_live_boot_cleared=%d\n", (int)(!r2.authority().is_boot_live(env.boot)));
-  return 0;
+  return b2 == b3 && r2.find_service(svc) != nullptr && !r2.authority().is_boot_live(env.boot) ? 0 : 1;
 }
